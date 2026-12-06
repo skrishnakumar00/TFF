@@ -382,7 +382,7 @@
     <div class="form-panel" id="formAddWin">
       <div class="form-row">
         <label>What changed</label>
-        <input type="text" id="fwnNote" maxlength="200" placeholder="e.g. switched to bulk atta (recurring)">
+        <input type="text" id="fwnNote" maxlength="200" placeholder="e.g. reduced AC usage">
       </div>
       <div class="form-row">
         <label>Estimate (optional, ₹)</label>
@@ -436,6 +436,7 @@
 
     <!-- ===== BALANCES markup (start) — remove with the BALANCES styles and script blocks ===== -->
     <div class="tab-panel hidden" id="tabPanelBalances">
+      <div class="pill-row" id="balMonthPills"></div>
       <div id="balancesBody"><p class="state-msg">Loading…</p></div>
       <div class="action-row" style="margin-top:14px;">
         <button class="btn secondary" id="balAddItemBtn"><i class="ti ti-plus"></i> Add item</button>
@@ -1558,8 +1559,11 @@ function saveCheerLine(after, wasAlreadyLogged){
  * - Repaid more than outstanding is refused; deleting a Borrowed entry that
  *   would leave repayments above borrowings is refused.  UNVERIFIED — NEEDS CONFIRMATION
  * Calculations
- * - Loan outstanding = Borrowed - Repaid, from the server.               CONFIRMED
- * - Card / bank balance = latest monthly snapshot, from the server.
+ * - Month pills (same list as the Ledger tab) choose the month shown. Updates on a
+ *   card/bank item are saved against the selected month. Only the current month and
+ *   earlier are listed (no future months).                UNVERIFIED — NEEDS CONFIRMATION
+ * - Loan outstanding = Borrowed - Repaid up to the end of that month, from the server. CONFIRMED
+ * - Card / bank balance = latest snapshot at or before that month, from the server.
  *                                                        UNVERIFIED — NEEDS CONFIRMATION
  * - Section total shown only when a section has more than one item;
  *   no combined total, no net position, no change vs previous month,
@@ -1567,7 +1571,7 @@ function saveCheerLine(after, wasAlreadyLogged){
  * Dependencies: apiGet, apiPost, fmt, monthLabel, MONTH_NAMES (ledger core);
  *   Apps Script BALANCES block; TAB-NAV's habitSwitchTab; Refresh button.
  * =================================================================== */
-const balState = { loaded:false, items:[], today:'', open:{}, form:null };
+const balState = { loaded:false, items:[], today:'', month:'', currentMonth:'', open:{}, form:null };
 function balEsc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function balDay(iso){ const p = String(iso || '').split('-').map(Number); return p.length === 3 ? `${p[2]} ${MONTH_NAMES[p[1]-1]}` : ''; }
 const BAL_SECTIONS = [
@@ -1578,18 +1582,40 @@ const BAL_SECTIONS = [
 
 async function balancesLoad(){
   const body = document.getElementById('balancesBody');
+  if (!balState.month && typeof currentMonth !== 'undefined') balState.month = currentMonth;
   let data;
-  try { data = await apiGet('balances'); } catch (err){ data = null; }
+  try { data = await apiGet('balances', balState.month ? { month: balState.month } : {}); } catch (err){ data = null; }
   if (!data || data.error){
     body.innerHTML = `<p class="state-msg">${balEsc((data && data.error) || "Couldn't load balances.")}</p>`;
     return;
   }
   balState.items = data.items || [];
   balState.today = data.today;
+  balState.month = data.month;
+  balState.currentMonth = data.currentMonth;
   balState.loaded = true;
   balancesRender();
 }
 
+function balRenderPills(){
+  const el = document.getElementById('balMonthPills');
+  // Current month and earlier only — balances are not planned ahead.
+  const all = (typeof months !== 'undefined' && months.length) ? months : [balState.month];
+  const list = all.filter(m => m <= balState.currentMonth);
+  el.innerHTML = list.map(m => `<button class="pill ${m === balState.month ? 'active' : ''}" data-month="${m}">${monthLabel(m)}${m === balState.currentMonth ? ' · current' : ''}</button>`).join('');
+  el.querySelectorAll('.pill').forEach(btn => btn.addEventListener('click', () => {
+    balState.month = btn.dataset.month; balState.form = null; balancesLoad();
+  }));
+}
+// Date limits for a loan entry: inside the selected month, never after today.
+function balMonthBounds(){
+  const [y, m] = balState.month.split('-').map(Number);
+  const p = n => String(n).padStart(2, '0');
+  const first = `${y}-${p(m)}-01`;
+  const last = `${y}-${p(m)}-${p(new Date(y, m, 0).getDate())}`;
+  const max = last < balState.today ? last : balState.today;
+  return { min: first, max };
+}
 function balItemHtml(it){
   const isLoan = it.kind === 'Loan';
   const open = !!balState.open[it.itemId];
@@ -1613,7 +1639,7 @@ function balItemHtml(it){
     } else {
       form = `<div class="bal-form">
         <div class="form-row"><label>${f.mode} — amount (₹)</label><input type="number" id="balFormAmount"></div>
-        <div class="form-row"><label>Date</label><input type="date" id="balFormDate" value="${balState.today}" max="${balState.today}"></div>
+        <div class="form-row"><label>Date</label><input type="date" id="balFormDate" value="${balMonthBounds().max}" min="${balMonthBounds().min}" max="${balMonthBounds().max}"></div>
         <div class="form-row"><label>Note (optional)</label><input type="text" id="balFormNote" maxlength="100"></div>
         <div class="form-actions"><button class="btn" data-save="${balEsc(it.itemId)}">Save</button><button class="btn secondary" data-cancel="1">Cancel</button></div>
         <p class="form-msg" id="balFormMsg"></p></div>`;
@@ -1643,13 +1669,15 @@ function balItemHtml(it){
 }
 
 function balancesRender(){
+  balRenderPills();
   const body = document.getElementById('balancesBody');
   let html = '';
   BAL_SECTIONS.forEach(sec => {
     const list = balState.items.filter(i => i.kind === sec.kind);
     if (!list.length) return;
     const total = list.reduce((s, i) => s + (i.balance || 0), 0);
-    html += `<div class="bal-section-head"><p class="col-label">${sec.title}</p>${list.length > 1 ? `<span class="bal-total num">${fmt(total)}</span>` : ''}</div>`;
+    const anyBalance = list.some(i => i.balance !== null && i.balance !== undefined);
+    html += `<div class="bal-section-head"><p class="col-label">${sec.title}</p>${(list.length > 1 && anyBalance) ? `<span class="bal-total num">${fmt(total)}</span>` : ''}</div>`;
     html += list.map(balItemHtml).join('');
   });
   body.innerHTML = html || `<p class="state-msg">Nothing added yet — use "Add item" below.</p>`;
@@ -1674,7 +1702,7 @@ async function balSaveForm(itemId){
   let body;
   if (f.mode === 'snapshot'){
     if (Number(amount) < 0){ msg.textContent = 'Enter zero or more.'; msg.className = 'form-msg error'; return; }
-    body = { action:'balanceSetSnapshot', itemId, balance: Number(amount) };
+    body = { action:'balanceSetSnapshot', itemId, balance: Number(amount), month: balState.month };
   } else {
     if (Number(amount) <= 0){ msg.textContent = 'Enter an amount above zero.'; msg.className = 'form-msg error'; return; }
     body = { action:'balanceLoanEvent', itemId, type: f.mode, amount: Number(amount),
