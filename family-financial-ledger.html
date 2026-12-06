@@ -1571,7 +1571,7 @@ function saveCheerLine(after, wasAlreadyLogged){
  * Dependencies: apiGet, apiPost, fmt, monthLabel, MONTH_NAMES (ledger core);
  *   Apps Script BALANCES block; TAB-NAV's habitSwitchTab; Refresh button.
  * =================================================================== */
-const balState = { loaded:false, items:[], today:'', month:'', currentMonth:'', open:{}, form:null };
+const balState = { cache:{}, gen:0, prefetched:false, loaded:false, items:[], today:'', month:'', currentMonth:'', open:{}, form:null };
 function balEsc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function balDay(iso){ const p = String(iso || '').split('-').map(Number); return p.length === 3 ? `${p[2]} ${MONTH_NAMES[p[1]-1]}` : ''; }
 const BAL_SECTIONS = [
@@ -1580,14 +1580,30 @@ const BAL_SECTIONS = [
   { kind:'Bank', title:'Bank accounts' },
 ];
 
-async function balancesLoad(){
+// Months already fetched are kept in balState.cache so switching pills is instant;
+// the other months are fetched quietly in the background after the first load.
+// Any save, delete, add or Refresh clears the cache (balState.gen guards late replies).
+async function balFetchMonth(m){
+  const data = await apiGet('balances', m ? { month: m } : {});
+  if (!data || data.error) throw new Error((data && data.error) || 'load failed');
+  return data;
+}
+async function balancesLoad(force){
   const body = document.getElementById('balancesBody');
   if (!balState.month && typeof currentMonth !== 'undefined') balState.month = currentMonth;
-  let data;
-  try { data = await apiGet('balances', balState.month ? { month: balState.month } : {}); } catch (err){ data = null; }
-  if (!data || data.error){
-    body.innerHTML = `<p class="state-msg">${balEsc((data && data.error) || "Couldn't load balances.")}</p>`;
-    return;
+  if (force){ balState.cache = {}; balState.gen++; balState.prefetched = false; }
+  const m = balState.month, gen = balState.gen;
+  let data = balState.cache[m];
+  if (!data){
+    if (balState.loaded) balRenderPills();   // highlight the chosen pill straight away
+    try { data = await balFetchMonth(m); }
+    catch (err){
+      if (m === balState.month) body.innerHTML = `<p class="state-msg">${balEsc(err.message === 'load failed' ? "Couldn't load balances." : err.message)}</p>`;
+      return;
+    }
+    if (gen !== balState.gen) return;
+    balState.cache[m] = data;
+    if (m !== balState.month) return;        // moved to another month meanwhile
   }
   balState.items = data.items || [];
   balState.today = data.today;
@@ -1595,6 +1611,17 @@ async function balancesLoad(){
   balState.currentMonth = data.currentMonth;
   balState.loaded = true;
   balancesRender();
+  if (!balState.prefetched){ balState.prefetched = true; balPrefetch(); }
+}
+async function balPrefetch(){
+  const gen = balState.gen;
+  const list = (typeof months !== 'undefined' ? months : []).filter(x => x <= balState.currentMonth && !balState.cache[x]);
+  await Promise.all(list.map(async x => {
+    try {
+      const d = await balFetchMonth(x);
+      if (gen === balState.gen && !balState.cache[x]) balState.cache[x] = d;
+    } catch (err){ /* a failed background fetch is simply retried on click */ }
+  }));
 }
 
 function balRenderPills(){
@@ -1715,7 +1742,7 @@ async function balSaveForm(itemId){
     msg.textContent = (res && res.error) ? res.error : "Couldn't save. Try again."; msg.className = 'form-msg error'; return;
   }
   balState.form = null;
-  await balancesLoad();
+  await balancesLoad(true);
 }
 
 async function balDeleteEvent(eventId){
@@ -1723,7 +1750,7 @@ async function balDeleteEvent(eventId){
   let res;
   try { res = await apiPost({ action:'balanceDeleteEvent', eventId }); } catch (err){ res = null; }
   if (!res || res.success !== true){ window.alert((res && res.error) ? res.error : "Couldn't delete. Try again."); return; }
-  await balancesLoad();
+  await balancesLoad(true);
 }
 
 document.getElementById('balAddItemBtn').addEventListener('click', () => {
@@ -1741,9 +1768,9 @@ document.getElementById('balNewSave').addEventListener('click', async () => {
   try { res = await apiPost({ action:'balanceAddItem', name, kind: document.getElementById('balNewKind').value }); } catch (err){ res = null; }
   if (!res || res.success !== true){ msg.textContent = (res && res.error) ? res.error : "Couldn't save. Try again."; msg.className = 'form-msg error'; return; }
   document.getElementById('balAddItemForm').classList.remove('open');
-  await balancesLoad();
+  await balancesLoad(true);
 });
-document.getElementById('refreshBtn').addEventListener('click', () => { if (balState.loaded) balancesLoad(); });
+document.getElementById('refreshBtn').addEventListener('click', () => { if (balState.loaded) balancesLoad(true); });
 /* ===== BALANCES script (end) ===== */
 
 /* ===================================================================
